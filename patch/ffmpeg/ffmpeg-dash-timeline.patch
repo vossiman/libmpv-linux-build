@@ -5,15 +5,16 @@ so a stale subtitle segment cannot hold up audio and video.
 
 --- a/libavformat/dashdec.c
 +++ b/libavformat/dashdec.c
-@@ -119,6 +119,7 @@
+@@ -119,6 +119,8 @@
      uint32_t init_sec_buf_read_offset;
      int64_t cur_timestamp;
      int is_restart_needed;
 +    int is_subtitle;
++    int subtitle_drained;
  };
 
  typedef struct DASHContext {
-@@ -263,6 +264,8 @@
+@@ -263,6 +265,8 @@
      int64_t j = 0;
      int64_t num = 0;
 
@@ -22,7 +23,7 @@ so a stale subtitle segment cannot hold up audio and video.
      if (pls->n_timelines) {
          for (i = 0; i < pls->n_timelines; i++) {
              if (pls->timelines[i]->starttime > 0) {
-@@ -318,7 +321,7 @@
+@@ -318,7 +322,7 @@
      return -1;
 
  finish:
@@ -31,7 +32,7 @@ so a stale subtitle segment cannot hold up audio and video.
  }
 
  static void free_fragment(struct fragment **seg)
-@@ -939,6 +942,7 @@
+@@ -939,6 +943,7 @@
          }
      }
      rep->parent = s;
@@ -39,7 +40,7 @@ so a stale subtitle segment cannot hold up audio and video.
      representation_segmenttemplate_node = find_child_node_by_name(representation_node, "SegmentTemplate");
      representation_baseurl_node = find_child_node_by_name(representation_node, "BaseURL");
      representation_segmentlist_node = find_child_node_by_name(representation_node, "SegmentList");
-@@ -1318,8 +1322,7 @@
+@@ -1318,8 +1323,7 @@
              ret = AVERROR_INVALIDDATA;
              goto cleanup;
          }
@@ -49,7 +50,7 @@ so a stale subtitle segment cannot hold up audio and video.
          xmlFree(val);
 
          attr = node->properties;
-@@ -1432,6 +1435,20 @@
+@@ -1432,6 +1436,20 @@
      return ret;
  }
 
@@ -70,7 +71,7 @@ so a stale subtitle segment cannot hold up audio and video.
  static int64_t calc_cur_seg_no(AVFormatContext *s, struct representation *pls)
  {
      DASHContext *c = s->priv_data;
-@@ -1443,13 +1460,16 @@
+@@ -1443,13 +1461,16 @@
              av_log(s, AV_LOG_TRACE, "in n_fragments mode\n");
              num = pls->first_seq_no;
          } else if (pls->n_timelines) {
@@ -91,10 +92,27 @@ so a stale subtitle segment cannot hold up audio and video.
          } else if (pls->fragment_duration){
              av_log(s, AV_LOG_TRACE, "in fragment_duration mode fragment_timescale = %"PRId64", presentation_timeoffset = %"PRId64"\n", pls->fragment_timescale, pls->presentation_timeoffset);
              if (pls->presentation_timeoffset) {
-@@ -1544,6 +1564,20 @@
+@@ -1520,6 +1541,8 @@
+         rep_src->timelines = NULL;
+         rep_src->n_timelines = 0;
+         rep_dest->cur_seq_no = rep_src->cur_seq_no;
++        if (rep_dest->cur_seq_no <= rep_dest->last_seq_no)
++            rep_dest->subtitle_drained = 0;
+     }
  }
 
+@@ -1538,11 +1561,27 @@
+         rep_dest->n_fragments  = rep_src->n_fragments;
+         rep_dest->parent  = rep_src->parent;
+         rep_dest->last_seq_no = calc_max_seg_no(rep_dest, c);
++        if (rep_dest->cur_seq_no < rep_dest->n_fragments)
++            rep_dest->subtitle_drained = 0;
+         rep_src->fragments = NULL;
+         rep_src->n_fragments = 0;
+     }
+ }
 
++
 +static void refresh_representation(DASHContext *c, struct representation *cur,
 +                                   struct representation *next)
 +{
@@ -108,11 +126,10 @@ so a stale subtitle segment cannot hold up audio and video.
 +    if (cur->fragments)
 +        move_segments(next, cur, c);
 +}
-+
+
  static int refresh_manifest(AVFormatContext *s)
  {
-     int ret = 0, i;
-@@ -1553,6 +1587,7 @@
+@@ -1553,6 +1592,7 @@
      struct representation **videos = c->videos;
      int n_audios = c->n_audios;
      struct representation **audios = c->audios;
@@ -120,7 +137,7 @@ so a stale subtitle segment cannot hold up audio and video.
      int n_subtitles = c->n_subtitles;
      struct representation **subtitles = c->subtitles;
      char *base_url = c->base_url;
-@@ -1572,56 +1607,30 @@
+@@ -1572,56 +1612,30 @@
          av_log(c, AV_LOG_ERROR,
                 "new manifest has mismatched no. of video representations, %d -> %d\n",
                 n_videos, c->n_videos);
@@ -192,7 +209,7 @@ so a stale subtitle segment cannot hold up audio and video.
      if (c->base_url)
          av_free(base_url);
      else
-@@ -1673,13 +1682,38 @@
+@@ -1673,13 +1687,40 @@
          }
      }
      if (c->is_live) {
@@ -200,8 +217,10 @@ so a stale subtitle segment cannot hold up audio and video.
 +            // Let all tracks consume the same window. If we reach the edge
 +            // before a new fragment is advertised, wait for a fresh MPD.
 +            for (int retry = 0; pls->cur_seq_no > calc_max_seg_no(pls, c); retry++) {
-+                if (pls->is_subtitle && (c->n_videos || c->n_audios))
++                if (pls->is_subtitle && (c->n_videos || c->n_audios)) {
++                    pls->subtitle_drained = 1;
 +                    return NULL;
++                }
 +                if (retry >= 30 || ff_check_interrupt(c->interrupt_callback))
 +                    return NULL;
 +                if (retry) {
@@ -236,7 +255,16 @@ so a stale subtitle segment cannot hold up audio and video.
              av_log(pls->parent, AV_LOG_VERBOSE, "old fragment: cur[%"PRId64"] min[%"PRId64"] max[%"PRId64"]\n", (int64_t)pls->cur_seq_no, min_seq_no, max_seq_no);
              pls->cur_seq_no = calc_cur_seg_no(pls->parent, pls);
          } else if (pls->cur_seq_no > max_seq_no) {
-@@ -2232,7 +2266,7 @@
+@@ -2210,7 +2251,7 @@
+         struct representation *pls = p[i];
+         int needed = !pls->assoc_stream || pls->assoc_stream->discard < AVDISCARD_ALL;
+
+-        if (needed && !pls->ctx) {
++        if (needed && !pls->ctx && !pls->subtitle_drained) {
+             pls->cur_seg_offset = 0;
+             pls->init_sec_buf_read_offset = 0;
+             /* Catch up */
+@@ -2232,7 +2273,7 @@
      DASHContext *c = s->priv_data;
      int ret = 0, i;
      int64_t mints = 0;
@@ -245,41 +273,48 @@ so a stale subtitle segment cannot hold up audio and video.
      struct representation *rep = NULL;
 
      recheck_discard_flags(s, c->videos, c->n_videos);
-@@ -2258,8 +2292,12 @@
+@@ -2258,9 +2299,10 @@
          }
      }
 
 +    media = cur;
      for (i = 0; i < c->n_subtitles; i++) {
          rep = c->subtitles[i];
-+        if (media && c->is_live && rep->is_restart_needed &&
-+            rep->cur_seq_no > rep->last_seq_no && finite_timeline(rep))
-+            continue;
-         if (!rep->ctx)
+-        if (!rep->ctx)
++        if (rep->subtitle_drained || !rep->ctx)
              continue;
          if (!cur || rep->cur_timestamp < mints) {
-@@ -2279,12 +2317,24 @@
+             cur = rep;
+@@ -2279,12 +2321,22 @@
              pkt->stream_index = cur->stream_index;
              return 0;
          }
-+        // Keep the exhausted subtitle demuxer until an A/V refresh extends
-+        // its timeline. A sparse subtitle track must never hold up playback.
-+        if (media && cur != media && c->is_live && finite_timeline(cur) &&
-+            cur->cur_seq_no > cur->last_seq_no) {
-+            cur = media;
-+            ret = 0;
-+            continue;
-+        }
-         if (cur->is_restart_needed) {
+-        if (cur->is_restart_needed) {
++        // A probe may have consumed the whole text segment while the
++        // demuxer still has cues. Only av_read_frame tells us it is empty.
++        if (cur->is_restart_needed &&
++            !(media && cur->is_subtitle && cur->cur_seq_no > cur->last_seq_no && finite_timeline(cur))) {
              cur->cur_seg_offset = 0;
              cur->init_sec_buf_read_offset = 0;
              cur->is_restart_needed = 0;
              ff_format_io_close(cur->parent, &cur->input);
              ret = reopen_demux_for_component(s, cur);
 +        }
-+        if (ret < 0 && media && cur != media && c->is_live) {
++        // An exhausted text track must not stall A/V or end a live event
++        // early when the final manifest switches to static.
++        if (ret < 0 && media && cur->is_subtitle) {
++            cur->subtitle_drained = 1;
 +            cur = media;
 +            ret = 0;
          }
      }
      return AVERROR_EOF;
+@@ -2308,7 +2360,8 @@
+     int j = 0;
+     int64_t duration = 0;
+
++    pls->subtitle_drained = 0;
+     av_log(pls->parent, AV_LOG_VERBOSE, "DASH seek pos[%"PRId64"ms] %s\n",
+            seek_pos_msec, dry_run ? " (dry)" : "");
+
+     // single fragment mode
