@@ -33,18 +33,18 @@ index 900e96c..5bf01f7 100644
  
  static void free_segment_dynarray(struct segment **segments, int n_segments)
 @@ -804,6 +813,8 @@ static int parse_playlist(HLSContext *c, const char *url,
-     struct segment **prev_segments = NULL;
-     int prev_n_segments = 0;
-     int64_t prev_start_seq_no = -1;
+     int64_t start_time_offset = 0;
+     int time_offset_flag = 0;
+     int finished = 0;
 +    /* Kazumi: Track if next segment follows DISCONTINUITY */
 +    int next_seg_after_discontinuity = 0;
  
      if (is_http && !in && c->http_persistent && c->playlist_pb) {
          in = c->playlist_pb;
 @@ -975,6 +986,15 @@ static int parse_playlist(HLSContext *c, const char *url,
+             }
          } else if (av_strstart(line, "#EXT-X-ENDLIST", &ptr)) {
-             if (pls)
-                 pls->finished = 1;
+             finished = 1;
 +        } else if (av_strstart(line, "#EXT-X-DISCONTINUITY", NULL)) {
 +            /* Kazumi: Mark that stream has discontinuity and next segment follows it */
 +            if (c->hls_ad_filter) {

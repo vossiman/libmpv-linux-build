@@ -52,19 +52,6 @@ jobs:
             unixodbc-dev libpq-dev libxxhash-dev libaom-dev
         pip3 install meson
 
-    - name: Install Vulkan
-      run: |
-        VULKAN_VERSION=1.3.296.0
-        VULKAN_SDK_URL=https://sdk.lunarg.com/sdk/download/${VULKAN_VERSION}/linux/vulkan-sdk-${VULKAN_VERSION}.tar.xz?Human=true
-        VULKAN_SDK_PATH=/tmp/vulkan-sdk
-
-        rm -rf ${VULKAN_SDK_PATH}
-
-        mkdir -p ${VULKAN_SDK_PATH}
-        wget -O vulkan-sdk.tar.xz "${VULKAN_SDK_URL}"
-        tar -xf vulkan-sdk.tar.xz -C ${VULKAN_SDK_PATH} --strip-components=1
-        rm -f vulkan-sdk.tar.xz
-
     - name: Build MPV
       run: |
         PATCH_DIR="${GITHUB_WORKSPACE}/patch"
@@ -84,6 +71,8 @@ jobs:
         printf "%s\n" --enable-small >> ffmpeg_options
         printf "%s\n" --enable-libass >> ffmpeg_options
         printf "%s\n" --enable-libdav1d >> ffmpeg_options
+        # Without libxml2 the *dash* pattern only picks up WebM DASH.
+        printf "%s\n" --enable-libxml2 >> ffmpeg_options
 
         printf "%s\n" --disable-bzlib >> ffmpeg_options
         printf "%s\n" --disable-sndio >> ffmpeg_options
@@ -133,7 +122,7 @@ jobs:
         ./use-rubberband-master
         ./use-libdisplay-info-master
         ./use-dav1d-custom 1.5.4
-        ./use-ffmpeg-custom n7.1.5
+        ./use-ffmpeg-custom n7.1.6
         ./use-libass-master
         ./use-libplacebo-custom 4c426e466814536def653cb23f1d1c287ea7a7f5
         ./use-mpv-custom f011d73d5fcf3f1907bbd6ddde3e860e3d611cf9
@@ -141,6 +130,10 @@ jobs:
         echo "updating submodules"
 
         ./update
+
+        # Fetch before the source snapshot so it includes libxml2 and its revision.
+        git clone --depth 1 --branch v2.15.4 https://github.com/GNOME/libxml2.git libxml2
+        test "$(git -C libxml2 rev-parse HEAD)" = 96498992efa48d52b0e8b83058bd88dbdaf153c1
 
         echo "applying patches to ffmpeg"
         
@@ -188,11 +181,44 @@ jobs:
         fi
 
         ./clean
+        # Ubuntu 24.04 and 26.04 have different libxml2 sonames. Keep the
+        # parser private to this build, like the other static dependencies.
+        cmake -S libxml2 -B xml_build -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_INSTALL_PREFIX="$PWD/build_libs" -DCMAKE_INSTALL_LIBDIR=lib \
+          -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_C_VISIBILITY_PRESET=hidden \
+          -DLIBXML2_WITH_MODULES=OFF -DLIBXML2_WITH_PROGRAMS=OFF -DLIBXML2_WITH_TESTS=OFF
+        cmake --build xml_build --parallel "$(nproc)" --target install
         ./build -j$(nproc)
 
         mkdir -p $GITHUB_WORKSPACE/artifacts
         cp sources.txt $GITHUB_WORKSPACE/artifacts/
+        {
+          cat libxml2/Copyright
+          for file in libxml2/dict.c libxml2/list.c; do
+            sed -n '1,/^ \*\//p' "$file"
+          done
+          sed -n '/The MIT License/,/^ \*\//p' libxml2/timsort.h
+        } > "$GITHUB_WORKSPACE/artifacts/libxml2-Copyright"
         cp -r mpv/build/* $GITHUB_WORKSPACE/artifacts
+
+    - name: Check that the shipped player can open DASH manifests
+      run: |
+        if readelf -d artifacts/libmpv.so.2 | grep 'NEEDED.*libxml2\.so'; then
+          echo "Unexpected dependency on the build host's libxml2" >&2
+          exit 1
+        fi
+        if nm -D --defined-only artifacts/libmpv.so.2 | grep -E ' xml(ReadMemory|GetProp|Free)$'; then
+          echo "libmpv must not expose its private XML parser" >&2
+          exit 1
+        fi
+        python3 - <<'PY'
+        import ctypes
+        find = ctypes.CDLL('artifacts/libmpv.so.2').av_find_input_format
+        find.argtypes = [ctypes.c_char_p]
+        find.restype = ctypes.c_void_p
+        if not find(b'dash'):
+            raise SystemExit('Missing MPEG-DASH demuxer')
+        PY
 
     - name: Upload artifacts
       uses: actions/upload-artifact@v4
@@ -214,7 +240,7 @@ jobs:
         
         if [ -f "$libmpv_file" ]; then
           echo "Packaging libmpv.so.2 as $libmpv_archive"
-          zip -j $libmpv_archive $libmpv_file "$GITHUB_WORKSPACE/artifacts/sources.txt"
+          zip -j "$libmpv_archive" "$libmpv_file" "$GITHUB_WORKSPACE/artifacts/"{sources.txt,libxml2-Copyright}
           mv "$GITHUB_WORKSPACE/source.tar.xz" "libmpv_lgpl_${{ matrix.arch }}_source.tar.xz"
         else
           echo "libmpv.so.2 not found at $libmpv_file"
