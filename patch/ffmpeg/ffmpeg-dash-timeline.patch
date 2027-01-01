@@ -1,0 +1,84 @@
+Keep live time-based DASH representations in step when the manifest rolls.
+A large startNumber used as a timeline index sends the player past the
+available fragments. Refresh the subtitle timeline along with both other
+tracks so a stale subtitle segment cannot hold up audio and video.
+
+--- a/libavformat/dashdec.c
++++ b/libavformat/dashdec.c
+@@ -1080,6 +1080,10 @@
+
+     if (rep->fragment_duration > 0 && !rep->fragment_timescale)
+         rep->fragment_timescale = 1;
++    // A $Time$ template addresses a zero-based timeline by timestamp.
++    // startNumber is for $Number$, not an index into SegmentTimeline.
++    if (rep->n_timelines && rep->url_template && strstr(rep->url_template, "$Time"))
++        rep->first_seq_no = 0;
+     rep->bandwidth = rep_bandwidth_val ? atoi(rep_bandwidth_val) : 0;
+     rep->framerate = av_make_q(0, 0);
+     if (type == AVMEDIA_TYPE_VIDEO) {
+@@ -1500,6 +1504,20 @@
+ }
+
+
++static void refresh_representation(DASHContext *c, struct representation *cur,
++                                   struct representation *next)
++{
++    if (cur->timelines && next->timelines) {
++        // Keep the offset in ticks. Rounding to seconds can select a previous fragment.
++        int64_t time = get_segment_start_time_based_on_timeline(cur, cur->cur_seq_no);
++        next->cur_seq_no = calc_next_seg_no_from_timelines(next, av_sat_sub64(time, 1));
++        if (next->cur_seq_no >= 0)
++            move_timelines(next, cur, c);
++    }
++    if (cur->fragments)
++        move_segments(next, cur, c);
++}
++
+ static int refresh_manifest(AVFormatContext *s)
+ {
+     int ret = 0, i;
+@@ -1543,38 +1561,12 @@
+         return AVERROR_INVALIDDATA;
+     }
+
+-    for (i = 0; i < n_videos; i++) {
+-        struct representation *cur_video = videos[i];
+-        struct representation *ccur_video = c->videos[i];
+-        if (cur_video->timelines) {
+-            // calc current time
+-            int64_t currentTime = get_segment_start_time_based_on_timeline(cur_video, cur_video->cur_seq_no) / cur_video->fragment_timescale;
+-            // update segments
+-            ccur_video->cur_seq_no = calc_next_seg_no_from_timelines(ccur_video, currentTime * cur_video->fragment_timescale - 1);
+-            if (ccur_video->cur_seq_no >= 0) {
+-                move_timelines(ccur_video, cur_video, c);
+-            }
+-        }
+-        if (cur_video->fragments) {
+-            move_segments(ccur_video, cur_video, c);
+-        }
+-    }
+-    for (i = 0; i < n_audios; i++) {
+-        struct representation *cur_audio = audios[i];
+-        struct representation *ccur_audio = c->audios[i];
+-        if (cur_audio->timelines) {
+-            // calc current time
+-            int64_t currentTime = get_segment_start_time_based_on_timeline(cur_audio, cur_audio->cur_seq_no) / cur_audio->fragment_timescale;
+-            // update segments
+-            ccur_audio->cur_seq_no = calc_next_seg_no_from_timelines(ccur_audio, currentTime * cur_audio->fragment_timescale - 1);
+-            if (ccur_audio->cur_seq_no >= 0) {
+-                move_timelines(ccur_audio, cur_audio, c);
+-            }
+-        }
+-        if (cur_audio->fragments) {
+-            move_segments(ccur_audio, cur_audio, c);
+-        }
+-    }
++    for (i = 0; i < n_videos; i++)
++        refresh_representation(c, videos[i], c->videos[i]);
++    for (i = 0; i < n_audios; i++)
++        refresh_representation(c, audios[i], c->audios[i]);
++    for (i = 0; i < n_subtitles; i++)
++        refresh_representation(c, subtitles[i], c->subtitles[i]);
+
+ finish:
+     // restore context
