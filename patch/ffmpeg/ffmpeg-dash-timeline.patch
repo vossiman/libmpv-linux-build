@@ -1,29 +1,45 @@
-Keep live time-based DASH representations in step when the manifest rolls.
-A large startNumber used as a timeline index sends the player past the
-available fragments. Refresh the subtitle timeline along with both other
-tracks so a stale subtitle segment cannot hold up audio and video.
+Keep live DASH representations in step when the manifest rolls. Follow the
+upstream conversion between absolute segment numbers and relative timeline
+indexes and keep times in ticks (FFmpeg 44178a5361). Refresh subtitles too,
+so a stale subtitle segment cannot hold up audio and video.
 
 --- a/libavformat/dashdec.c
 +++ b/libavformat/dashdec.c
-@@ -1080,6 +1080,10 @@
+@@ -263,6 +263,8 @@
+     int64_t j = 0;
+     int64_t num = 0;
 
-     if (rep->fragment_duration > 0 && !rep->fragment_timescale)
-         rep->fragment_timescale = 1;
-+    // A $Time$ template addresses a zero-based timeline by timestamp.
-+    // startNumber is for $Number$, not an index into SegmentTimeline.
-+    if (rep->n_timelines && rep->url_template && strstr(rep->url_template, "$Time"))
-+        rep->first_seq_no = 0;
-     rep->bandwidth = rep_bandwidth_val ? atoi(rep_bandwidth_val) : 0;
-     rep->framerate = av_make_q(0, 0);
-     if (type == AVMEDIA_TYPE_VIDEO) {
-@@ -1500,6 +1504,20 @@
++    // Segment numbers include startNumber, timeline indexes do not.
++    cur_seq_no -= pls->first_seq_no;
+     if (pls->n_timelines) {
+         for (i = 0; i < pls->n_timelines; i++) {
+             if (pls->timelines[i]->starttime > 0) {
+@@ -318,7 +320,7 @@
+     return -1;
+
+ finish:
+-    return num;
++    return av_sat_add64(num, pls->first_seq_no);
+ }
+
+ static void free_fragment(struct fragment **seg)
+@@ -1448,8 +1450,6 @@
+             num = calc_next_seg_no_from_timelines(pls, start_time_offset);
+             if (num == -1)
+                 num = pls->first_seq_no;
+-            else
+-                num += pls->first_seq_no;
+         } else if (pls->fragment_duration){
+             av_log(s, AV_LOG_TRACE, "in fragment_duration mode fragment_timescale = %"PRId64", presentation_timeoffset = %"PRId64"\n", pls->fragment_timescale, pls->presentation_timeoffset);
+             if (pls->presentation_timeoffset) {
+@@ -1544,6 +1544,20 @@
  }
 
 
 +static void refresh_representation(DASHContext *c, struct representation *cur,
 +                                   struct representation *next)
 +{
-+    if (cur->timelines && next->timelines) {
++    if (cur->timelines && next->timelines && cur->fragment_timescale > 0) {
 +        // Keep the offset in ticks. Rounding to seconds can select a previous fragment.
 +        int64_t time = get_segment_start_time_based_on_timeline(cur, cur->cur_seq_no);
 +        next->cur_seq_no = calc_next_seg_no_from_timelines(next, av_sat_sub64(time, 1));
@@ -37,14 +53,14 @@ tracks so a stale subtitle segment cannot hold up audio and video.
  static int refresh_manifest(AVFormatContext *s)
  {
      int ret = 0, i;
-@@ -1543,38 +1561,12 @@
+@@ -1587,38 +1601,12 @@
          return AVERROR_INVALIDDATA;
      }
 
 -    for (i = 0; i < n_videos; i++) {
 -        struct representation *cur_video = videos[i];
 -        struct representation *ccur_video = c->videos[i];
--        if (cur_video->timelines) {
+-        if (cur_video->timelines && cur_video->fragment_timescale > 0) {
 -            // calc current time
 -            int64_t currentTime = get_segment_start_time_based_on_timeline(cur_video, cur_video->cur_seq_no) / cur_video->fragment_timescale;
 -            // update segments
@@ -60,7 +76,7 @@ tracks so a stale subtitle segment cannot hold up audio and video.
 -    for (i = 0; i < n_audios; i++) {
 -        struct representation *cur_audio = audios[i];
 -        struct representation *ccur_audio = c->audios[i];
--        if (cur_audio->timelines) {
+-        if (cur_audio->timelines && cur_audio->fragment_timescale > 0) {
 -            // calc current time
 -            int64_t currentTime = get_segment_start_time_based_on_timeline(cur_audio, cur_audio->cur_seq_no) / cur_audio->fragment_timescale;
 -            // update segments
